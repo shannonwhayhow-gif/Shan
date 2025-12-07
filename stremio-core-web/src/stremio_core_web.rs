@@ -1,4 +1,4 @@
-use std::sync::RwLock;
+use std::{sync::RwLock, time::Duration};
 
 use enclose::enclose;
 use futures::{future, try_join, FutureExt, StreamExt};
@@ -6,7 +6,7 @@ use gloo_utils::format::JsValueSerdeExt;
 use once_cell::sync::Lazy;
 use tracing::{error, info, Level};
 use tracing_wasm::WASMLayerConfigBuilder;
-use wasm_bindgen::{prelude::wasm_bindgen, JsValue, UnwrapThrowExt};
+use wasm_bindgen::{prelude::wasm_bindgen, JsCast as _, JsValue, UnwrapThrowExt};
 
 use stremio_core::{
     constants::{
@@ -29,9 +29,10 @@ use stremio_core::{
 };
 
 use crate::{
-    env::WebEnv,
+    env::{WebEnv, UNKNOWN_ERROR},
     event::WebEvent,
     model::{WebModel, WebModelField},
+    timers::create_interval,
 };
 
 #[allow(clippy::type_complexity)]
@@ -122,7 +123,8 @@ pub async fn initialize_runtime(emit_to_ui: js_sys::Function) -> Result<(), JsVa
                         effects.into_iter().collect::<Vec<_>>(),
                         1000,
                     );
-                    WebEnv::exec_concurrent(rx.for_each(move |event| {
+
+                    let rx_fut = rx.for_each(move |event| {
                         if let RuntimeEvent::CoreEvent(event) = &event {
                             WebEnv::exec_concurrent(WebEnv::get_location_hash().then(
                                 enclose!((event) move |location_hash| async move {
@@ -146,7 +148,52 @@ pub async fn initialize_runtime(emit_to_ui: js_sys::Function) -> Result<(), JsVa
                             .call1(&JsValue::NULL, &<JsValue as JsValueSerdeExt>::from_serde(&event).expect("Event handler: JsValue from Event"))
                             .expect("emit event failed");
                         future::ready(())
-                    }));
+                    });
+
+                    let timer = async {
+                        loop {
+                            let dispatch_f = || {
+                                let runtime_action = RuntimeAction {
+                                    action: Action::StreamingServer(
+                                        stremio_core::runtime::msg::ActionStreamingServer::Refresh,
+                                    ),
+                                    field: None,
+                                };
+
+                                let result = dispatch_internal(runtime_action, None);
+                                if let Err(state) = result {
+                                    error!(
+                                        ?state,
+                                        "Dispatch failed for Server::Refresh recurring action"
+                                    )
+                                }
+                            };
+
+                            let server_refresh_interval = create_interval(
+                                Duration::from_secs(30).as_millis().try_into().unwrap(),
+                                dispatch_f,
+                            );
+
+                            match server_refresh_interval {
+                                Ok(id) => {
+                                    info!(%id, "Refresh interval for streaming server set with");
+                                }
+                                Err(err) => {
+                                    let js_error = err
+                                        .dyn_into::<js_sys::Error>()
+                                        .map(|error| String::from(error.message()))
+                                        .unwrap_or_else(|_| UNKNOWN_ERROR.to_owned());
+                                    error!(%js_error, "Refresh interval failed to be set for streaming server. Trying again...");
+
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                    };
+                    let join = futures::future::join(rx_fut, timer).map(drop);
+                    // let join = rx_fut;
+                    WebEnv::exec_concurrent(join);
                     *RUNTIME.write().expect("runtime write failed") =
                         Some(Loadable::Ready(runtime));
                     Ok(())
@@ -204,25 +251,53 @@ pub fn dispatch(action: JsValue, field: JsValue, location_hash: JsValue) {
         .expect("dispatch failed because of Action");
     let field: Option<WebModelField> =
         JsValueSerdeExt::into_serde(&field).expect("dispatch failed because of Field");
+
+    let runtime_action: RuntimeAction<WebEnv, WebModel> = RuntimeAction { action, field };
+    let location_hash = location_hash.as_string();
+    if let Err(state) = dispatch_internal(runtime_action, location_hash) {
+        error!(?state, "Failed to dispatch action due to")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum State {
+    /// No runtime has been set yet.
+    /// Please, initialize core first!
+    RuntimeNotSet,
+    /// Runtime is Loading or Error
+    RuntimeNotReady,
+    ModelReadFailed,
+}
+
+fn dispatch_internal(
+    runtime_action: RuntimeAction<WebEnv, WebModel>,
+    location_hash: Option<String>,
+) -> Result<(), State> {
     let runtime = RUNTIME.read().expect("runtime read failed");
-    let runtime = runtime
-        .as_ref()
-        .expect("runtime is not ready - None")
-        .as_ref()
-        .expect("runtime is not ready - Loading or Error");
+    let runtime = runtime.as_ref().ok_or(State::RuntimeNotSet)?;
+
+    let runtime = runtime.ready().ok_or(State::RuntimeNotReady)?;
+
     {
-        let model = runtime.model().expect("model read failed");
+        let model = runtime.model().map_err(|_| State::ModelReadFailed)?;
         let path = location_hash
-            .as_string()
             .and_then(|location_hash| location_hash.split('#').last().map(|path| path.to_owned()))
             .unwrap_or_default();
         WebEnv::emit_to_analytics(
-            &WebEvent::CoreAction(Box::new(action.to_owned())),
+            &WebEvent::CoreAction(Box::new(runtime_action.action.to_owned())),
             &model,
             &path,
         );
     }
-    runtime.dispatch(RuntimeAction { action, field });
+
+    // let runtime_action_clone: RuntimeAction<WebEnv, WebModel> = RuntimeAction {
+    //     action: runtime_action.action.clone(),
+    //     field: runtime_action.field.clone(),
+    // };
+    let _result = runtime.dispatch(runtime_action);
+    // tracing::trace!(?runtime_action_clone, ?_result, "Runtime action dispatched");
+
+    Ok(())
 }
 
 #[wasm_bindgen]
